@@ -15,7 +15,7 @@ on:
         required: true
         type: string
       timeout-seconds:
-        description: 'Seconds the application gets to become ready'
+        description: 'Seconds the application gets to become ready (at most 1200)'
         required: false
         default: 600
         type: number
@@ -43,6 +43,7 @@ concurrency:
 jobs:
   smoke-test:
     runs-on: ${{ matrix.os }}
+    # Longer than the largest readiness timeout, so that the wait ends first and the logs are uploaded
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -77,8 +78,8 @@ jobs:
     - name: Check readiness timeout
       shell: bash
       run: |
-        if ! [[ "$SMOKE_TEST_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
-          echo "::error::The readiness timeout must be a positive whole number of seconds"
+        if ! [[ "$SMOKE_TEST_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$SMOKE_TEST_TIMEOUT_SECONDS" -gt 1200 ]; then
+          echo "::error::The readiness timeout must be a whole number of seconds from 1 to 1200"
           exit 1
         fi
 
@@ -88,7 +89,6 @@ jobs:
       shell: bash
       env:
         BUILD_RUN_ID: ${{ inputs.build-run-id }}
-        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         GH_TOKEN: ${{ github.token }}
       run: |
         if ! [[ "$BUILD_RUN_ID" =~ ^[0-9]+$ ]]; then
@@ -98,29 +98,25 @@ jobs:
         run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID") || {
           echo "::error::Could not read run $BUILD_RUN_ID"; exit 1; }
         # A matching artifact name and its own checksums do not identify the workflow that built it.
+        # tr: on Windows jq ends each line with a carriage return, which the shell keeps.
         sha=$(jq -er '
           select(.head_repository.full_name == env.GITHUB_REPOSITORY and .event == "workflow_dispatch")
           | select(.path == ".github/workflows/installers.yml" or .path == ".github/workflows/installers-build-and-smoke-test.yml")
           | .head_sha | select(test("^[0-9a-f]{40}$"))
-        ' <<< "$run") || { echo "::error::Run $BUILD_RUN_ID must be a manual installer build in $GITHUB_REPOSITORY"; exit 1; }
-        # The installer runs as root, and a job on the default branch can save caches which the runs of every branch
-        # restore. There we install only a build that ran on the default branch, so with its caches, of one of its
-        # commits.
-        if [[ -z "$DEFAULT_BRANCH" ]]; then
-          echo "::error::The default branch of $GITHUB_REPOSITORY is unknown"
+        ' <<< "$run" | tr -d '\r') || {
+          echo "::error::Run $BUILD_RUN_ID must be a manual installer build in $GITHUB_REPOSITORY"; exit 1; }
+        # The installer runs as root, and a job can save caches which later runs of its branch restore, on the
+        # default branch the runs of every branch. So we install only a build that ran on the branch of this run,
+        # so with its caches, of one of its commits.
+        if [[ "$(jq -r '.head_branch' <<< "$run" | tr -d '\r')" != "$GITHUB_REF_NAME" ]]; then
+          echo "::error::Run $BUILD_RUN_ID did not run on $GITHUB_REF_NAME. Start the smoke test on the branch of that build."
           exit 1
         fi
-        if [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
-          if [[ "$(jq -r '.head_branch' <<< "$run")" != "$DEFAULT_BRANCH" ]]; then
-            echo "::error::Run $BUILD_RUN_ID did not run on $DEFAULT_BRANCH. Start the smoke test on the branch of that build."
-            exit 1
-          fi
-          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" | jq -er '.status') || {
-            echo "::error::Could not compare $sha with $GITHUB_SHA"; exit 1; }
-          if [[ "$status" != "ahead" && "$status" != "identical" ]]; then
-            echo "::error::Run $BUILD_RUN_ID built $sha, which is not in the history of $DEFAULT_BRANCH"
-            exit 1
-          fi
+        status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" | jq -er '.status' | tr -d '\r') || {
+          echo "::error::Could not compare $sha with $GITHUB_SHA"; exit 1; }
+        if [[ "$status" != "ahead" && "$status" != "identical" ]]; then
+          echo "::error::Run $BUILD_RUN_ID built $sha, which is not in the history of $GITHUB_REF_NAME"
+          exit 1
         fi
         echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
